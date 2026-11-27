@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.idea/
+.vscode/
+.pytest_cache/
+.env
+.env.*
+*.exe
+*.spec
+/build/
+/dist/
+study.db*
+英语拾词数据/
