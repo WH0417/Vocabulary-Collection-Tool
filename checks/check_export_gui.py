@@ -43,6 +43,8 @@ def check_gui():
         store.set_setting("auto_translate", True)
         store.save_external("filtered one", "中文一", "四级")
         store.save_external("filtered two", "中文二", "四级")
+        store.save_external("filtered two", "中文二", "四级", window_title="另一处来源")
+        store.save_external("filtered two", "中文二", "考研", window_title="另一考试来源")
         store.save_external("other exam", "另一考试", "考研")
         store.close()
         test_document = directory / "imported.docx"
@@ -100,7 +102,8 @@ def check_gui():
                             assert rows.fieldnames == ["词形", "释义"]
                             assert [row["词形"] for row in rows] == ["filtered two", "filtered one"]
                     elif suffix == ".md":
-                        assert "other exam" in delivery.read_text(encoding="utf-8")
+                        markdown = delivery.read_text(encoding="utf-8")
+                        assert "other exam" in markdown and markdown.count("filtered two") == 1
 
                 app.settings()
                 window = app.settings_window

@@ -17,6 +17,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 import webbrowser
 
+from desktop_shortcut import ensure_desktop_shortcut
 from local_model import LocalModel
 from portable import DATABASE_NAME, PORTABLE_DATA_NAME, create_portable_copy, export_cards
 from providers import (
@@ -25,7 +26,7 @@ from providers import (
 )
 from providers import save_settings as save_settings_to_store
 from reader import DocumentError, open_document
-from study import EXAMS, Lexicon, StudyStore, TranslationError, make_cloze
+from study import EXAMS, Lexicon, StudyStore, TranslationError, group_cards, make_cloze
 
 
 INK = "#172c2a"
@@ -38,8 +39,8 @@ ACCENT = "#136655"
 PALE = "#deeee6"
 MARK = "#f8e5a9"
 UI = "Microsoft YaHei UI"
+READER_FONT_SIZE = 18
 WORD_RE = re.compile(r"[A-Za-z]+(?:[’'-][A-Za-z]+)*")
-GESTURES = ("右键双击", "左键双击", "选区快捷键")
 HERE = Path(__file__).resolve().parent
 DEMO = HERE / "sample" / "The Power of Small Habits.docx"
 PROVIDERS = {
@@ -188,17 +189,18 @@ class App:
         self.unit = None
         self.index = 0
         self.pdf_text = False
+        self.zoom = 1.0
         self.selection = None
         self.drag_word = None
         self.pdf_photo = None
         self.pdf_geometry = None
+        self.pdf_zoom_anchor = None
         self.render_after = None
         self.jump_after = None
         self.page_cards = []
         self.card = None
         self.view = None
         self.exam = tk.StringVar(value=self.store.get_setting("exam", EXAMS[0]))
-        self.gesture = tk.StringVar(value=self.store.get_setting("gesture", GESTURES[0]))
         self.auto = tk.BooleanVar(value=self.store.get_setting("auto_translate", True))
         self.translation_config = load_settings(self.store, default_provider="mymemory")
         self.translation_revision = 0
@@ -212,7 +214,7 @@ class App:
         self.card_action = ""
         self.right_tab = "word"
         self.translation_target = None
-        self.table_cards = {}
+        self.table_groups = {}
         self.review_card = None
         self.review_revealed = False
         self.root.title("英语拾词")
@@ -257,13 +259,15 @@ class App:
         glyph.create_oval(1, 1, 31, 31, fill=ACCENT, outline="")
         glyph.create_polygon(11, 9, 22, 9, 22, 24, 16.5, 20, 11, 24, fill=PAPER, outline="")
         label(brand, "英语拾词", size=16, bold=True).pack(side="left")
+        self.sidebar_button = button(header, "隐藏侧栏", self.toggle_sidebar)
+        self.sidebar_button.pack(side="left", pady=13)
         button(header, "打开文档", self.open_dialog, kind="primary").pack(side="right", padx=(8, 19), pady=13)
         button(header, "设置", self.settings).pack(side="right", pady=13)
         tk.Frame(self.root, bg=LINE, height=1).pack(fill="x")
 
         work = tk.Frame(self.root, bg=BG)
         work.pack(fill="both", expand=True)
-        rail = tk.Frame(work, bg=RAIL, width=190)
+        rail = self.sidebar = tk.Frame(work, bg=RAIL, width=190)
         rail.pack(side="left", fill="y")
         rail.pack_propagate(False)
         label(rail, "学习阶段", size=9, bold=True, fg=MUTED).pack(fill="x", padx=17, pady=(22, 7))
@@ -334,7 +338,7 @@ class App:
         self.scroll.pack(side="right", fill="y")
         self.text = tk.Text(
             self.viewport, bg=PAPER, fg=INK, bd=0, highlightthickness=0,
-            font=("Georgia", 18), wrap="word", padx=34, pady=29,
+            font=("Georgia", READER_FONT_SIZE), wrap="word", padx=34, pady=29,
             spacing1=3, spacing3=12, insertbackground=INK, selectbackground=PALE,
             selectforeground=INK, yscrollcommand=self.scroll.set, cursor="xterm",
         )
@@ -343,23 +347,32 @@ class App:
         self.text.tag_raise("sel")
         self.text.configure(state="disabled")
         self.text.bind("<ButtonPress-1>", self.clear_text_selection)
-        self.text.bind("<Double-Button-1>", lambda e: self.capture_text_at(e, GESTURES[1]))
-        self.text.bind("<Double-Button-3>", lambda e: self.capture_text_at(e, GESTURES[0]))
+        self.text.bind("<Double-Button-1>", self.capture_text_at)
+        self.pdf_hscroll = ttk.Scrollbar(self.viewport, orient="horizontal")
         self.canvas = tk.Canvas(self.viewport, bg="#e6ede9", bd=0, highlightthickness=0,
-                                yscrollcommand=self.scroll.set, cursor="crosshair")
+                                yscrollcommand=self.scroll.set, xscrollcommand=self.pdf_hscroll.set,
+                                cursor="crosshair")
+        self.pdf_hscroll.configure(command=self.canvas.xview)
         self.canvas.bind("<Configure>", self.resize_pdf)
         self.canvas.bind("<ButtonPress-1>", self.begin_pdf_selection)
         self.canvas.bind("<B1-Motion>", self.extend_pdf_selection)
-        self.canvas.bind("<Double-Button-1>", lambda e: self.capture_pdf_at(e, GESTURES[1]))
-        self.canvas.bind("<Double-Button-3>", lambda e: self.capture_pdf_at(e, GESTURES[0]))
+        self.canvas.bind("<Double-Button-1>", self.capture_pdf_at)
         self.canvas.bind("<MouseWheel>", self.scroll_pdf)
         self.canvas.bind("<Button-4>", lambda e: self.canvas.yview_scroll(-3, "units"))
         self.canvas.bind("<Button-5>", lambda e: self.canvas.yview_scroll(3, "units"))
+        for widget in (self.text, self.canvas):
+            widget.bind("<Control-MouseWheel>", self.zoom_reader)
+            widget.bind("<Control-Button-4>", self.zoom_reader)
+            widget.bind("<Control-Button-5>", self.zoom_reader)
+            # Preserve the dragged range through the first click of the shortcut.
+            widget.bind("<Control-Button-1>", lambda _: "break")
+            widget.bind("<Control-B1-Motion>", lambda _: "break")
+            widget.bind("<Control-Double-Button-1>", self.capture_selection)
         self.text.pack(side="left", fill="both", expand=True)
 
         foot = tk.Frame(center, bg=BG)
         foot.pack(before=self.viewport, side="bottom", fill="x", pady=(6, 0))
-        self.gesture_hint = label(foot, self.gesture_caption(), fg=MUTED, size=9)
+        self.gesture_hint = label(foot, "左键双击取词  ·  Ctrl + 双击左键收藏选区", fg=MUTED, size=9)
         self.gesture_hint.pack(side="left", padx=2)
         button(foot, "收藏选区", self.capture_selection).pack(side="right")
         button(foot, "翻译选区", self.request_selection_translation).pack(side="right", padx=4)
@@ -399,11 +412,13 @@ class App:
         button(tools, "便携副本", self.portable_copy_dialog).pack(side="right", padx=(0, 6))
         table = tk.Frame(area, bg=PAPER, highlightthickness=1, highlightbackground=LINE)
         table.pack(fill="both", expand=True)
-        columns = ("term", "meaning", "exam", "source")
+        columns = ("term", "captures", "meaning", "exam", "source")
         self.tree = ttk.Treeview(table, columns=columns, show="headings", selectmode="extended")
-        for key, caption, width in zip(columns, ("生词 / 短语", "中文释义", "考试", "来源"), (155, 285, 100, 210)):
-            self.tree.heading(key, text=caption, anchor="w")
-            self.tree.column(key, width=width, anchor="w", stretch=key in ("meaning", "source"))
+        captions = ("生词 / 短语", "收藏次数", "中文释义", "考试", "来源")
+        for key, caption, width in zip(columns, captions, (155, 82, 250, 85, 185)):
+            anchor = "center" if key == "captures" else "w"
+            self.tree.heading(key, text=caption, anchor=anchor)
+            self.tree.column(key, width=width, anchor=anchor, stretch=key in ("meaning", "source"))
         scroll = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
@@ -420,14 +435,14 @@ class App:
         self.refresh_card_actions()
 
     def export_cards_dialog(self):
-        all_cards = tuple(self.store.cards())
-        if not all_cards:
+        all_groups = group_cards(self.store.cards())
+        if not all_groups:
             messagebox.showinfo("导出词卡", "还没有可以导出的词卡。", parent=self.root)
             return
-        filtered = tuple(self.store.cards(exam=self.filter.get()))
+        filtered = group_cards(self.store.cards(exam=self.filter.get()))
         selected_ids = set(self.tree.selection())
-        selected = tuple(card for card in filtered if str(card.id) in selected_ids)
-        scopes = {"selected": selected, "filtered": filtered, "all": all_cards}
+        selected = [group for group in filtered if any(str(card.id) in selected_ids for card in group.cards)]
+        scopes = {"selected": selected, "filtered": filtered, "all": all_groups}
         window = tk.Toplevel(self.root, bg=PAPER)
         window.title("导出词卡")
         window.transient(self.root)
@@ -464,7 +479,8 @@ class App:
                 messagebox.showerror("文件格式不匹配", f"请使用 {suffix} 扩展名保存。", parent=window)
                 return
             try:
-                count = export_cards(self.store, scopes[scope.get()], path)
+                cards = (replace(group.card, meaning=group.meaning) for group in scopes[scope.get()])
+                count = export_cards(self.store, cards, path)
             except (OSError, ValueError, sqlite3.Error, RuntimeError) as error:
                 messagebox.showerror("导出失败", str(error), parent=window)
                 return
@@ -513,6 +529,14 @@ class App:
         self.review_panel = tk.Frame(area, bg=PAPER, highlightthickness=1, highlightbackground=LINE)
         self.review_panel.pack(fill="x")
 
+    def toggle_sidebar(self):
+        if self.sidebar.winfo_manager():
+            self.sidebar.pack_forget()
+            self.sidebar_button.configure(text="显示侧栏")
+        else:
+            self.sidebar.pack(before=self.main, side="left", fill="y")
+            self.sidebar_button.configure(text="隐藏侧栏")
+
     def switch_view(self, name):
         if self.view:
             self.views[self.view].pack_forget()
@@ -532,12 +556,6 @@ class App:
         if self.view == "review":
             self.show_review()
 
-    def gesture_caption(self):
-        gesture = self.gesture.get()
-        if gesture == GESTURES[2]:
-            return "拖选后按 Ctrl + Enter 收藏"
-        return f"{gesture}取词  ·  Ctrl + Enter 收藏选区"
-
     def settings(self):
         if self.settings_window and self.settings_window.winfo_exists():
             self.settings_window.lift()
@@ -550,11 +568,7 @@ class App:
         window.grab_set()
         body = tk.Frame(window, bg=PAPER)
         body.pack(fill="both", expand=True, padx=22, pady=18)
-        label(body, "阅读与翻译", size=16, bold=True).pack(fill="x", pady=(0, 13))
-        label(body, "取词方式", bold=True).pack(fill="x")
-        gesture = tk.StringVar(value=self.gesture.get())
-        ttk.Combobox(body, textvariable=gesture, values=GESTURES, state="readonly", width=53,
-                    font=widget_font()).pack(fill="x", pady=(5, 13))
+        label(body, "翻译设置", size=16, bold=True).pack(fill="x", pady=(0, 13))
         auto = tk.BooleanVar(value=self.auto.get())
         label(body, "翻译服务", bold=True).pack(fill="x")
         quick_codes = {PROVIDERS[name]: name for name in QUICK_PROVIDERS}
@@ -664,7 +678,6 @@ class App:
             except (TranslationError, SecretError, sqlite3.Error) as error:
                 test_status.configure(text=str(error), fg="#8e421d")
                 return
-            self.gesture.set(gesture.get())
             self.auto.set(auto.get())
             if config != self.translation_config:
                 self.translation_config = config
@@ -672,10 +685,8 @@ class App:
                 self.translation_target = None
                 self.translation_cache.clear()
                 self.focus_pending.clear()
-            for key, value in (("gesture", self.gesture.get()), ("auto_translate", self.auto.get()),
-                               ("model", config.ollama_model)):
+            for key, value in (("auto_translate", self.auto.get()), ("model", config.ollama_model)):
                 self.store.set_setting(key, value)
-            self.gesture_hint.configure(text=self.gesture_caption())
             close_settings()
             if self.unit and self.auto.get():
                 self.request_current_translation(show=False)
@@ -784,14 +795,17 @@ class App:
         return self.document and self.document.is_pdf and not self.pdf_text
 
     def paint_unit(self):
+        self.pdf_zoom_anchor = None
         if self.use_canvas():
             self.text.pack_forget()
             self.scroll.configure(command=self.canvas.yview)
             self.canvas.pack(side="left", fill="both", expand=True)
+            self.canvas.xview_moveto(0)
             self.canvas.yview_moveto(0)
             self.resize_pdf()
             return
         self.canvas.pack_forget()
+        self.pdf_hscroll.pack_forget()
         self.scroll.configure(command=self.text.yview)
         self.text.pack(side="left", fill="both", expand=True)
         self.text.configure(state="normal")
@@ -810,25 +824,55 @@ class App:
         self.render_after = None
         if not self.use_canvas() or self.unit is None:
             return
-        width = max(240, min(960, self.canvas.winfo_width() - 32))
-        if self.pdf_geometry and self.pdf_geometry[:2] == (self.index, width):
-            self.refresh_marks()
-            return
-        try:
-            png = self.document.render_page(self.index, width)
-            self.pdf_photo = tk.PhotoImage(data=base64.b64encode(png).decode("ascii"), format="png")
-        except (DocumentError, OSError, tk.TclError) as error:
-            self.status.configure(text=f"原页预览失败，已切换到文本视图。{error}")
-            self.toggle_pdf()
-            return
-        left = max(10, (self.canvas.winfo_width() - self.pdf_photo.width()) // 2)
+        available = self.canvas.winfo_width()
+        fit_width = max(240, min(960, available - 32))
+        width = round(fit_width * self.zoom)
+        if not self.pdf_geometry or self.pdf_geometry[:2] != (self.index, width):
+            try:
+                png = self.document.render_page(self.index, width)
+                self.pdf_photo = tk.PhotoImage(data=base64.b64encode(png).decode("ascii"), format="png")
+            except (DocumentError, OSError, tk.TclError) as error:
+                self.status.configure(text=f"原页预览失败，已切换到文本视图。{error}")
+                self.toggle_pdf()
+                return
+        left = max(16, (available - self.pdf_photo.width()) // 2)
         top = 16
-        self.pdf_geometry = (self.index, width, left, top,
-                             self.pdf_photo.width() / self.unit.width, self.pdf_photo.height() / self.unit.height)
+        sx, sy = self.pdf_photo.width() / self.unit.width, self.pdf_photo.height() / self.unit.height
+        self.pdf_geometry = (self.index, width, left, top, sx, sy)
+        extent_x = max(available, left + self.pdf_photo.width() + 16)
+        extent_y = top + self.pdf_photo.height() + 17
+        if extent_x > available:
+            if not self.pdf_hscroll.winfo_manager():
+                self.pdf_hscroll.pack(before=self.canvas, side="bottom", fill="x")
+        else:
+            self.pdf_hscroll.pack_forget()
         self.canvas.delete("all")
         self.canvas.create_image(left, top, image=self.pdf_photo, anchor="nw")
-        self.canvas.configure(scrollregion=(0, 0, self.canvas.winfo_width(), top + self.pdf_photo.height() + 17))
+        self.canvas.configure(scrollregion=(0, 0, extent_x, extent_y))
+        if self.pdf_zoom_anchor is not None:
+            x, y, page_x, page_y = self.pdf_zoom_anchor
+            self.pdf_zoom_anchor = None
+            self.canvas.xview_moveto((left + page_x * sx - x) / extent_x)
+            self.canvas.yview_moveto((top + page_y * sy - y) / extent_y)
         self.refresh_marks()
+
+    def zoom_reader(self, event):
+        if self.unit is None:
+            return "break"
+        delta = {4: 120, 5: -120}.get(event.num, event.delta)
+        zoom = max(0.5, min(2.5, round(self.zoom + delta / 1200, 3)))
+        if zoom == self.zoom:
+            return "break"
+        self.zoom = zoom
+        first_visible = self.text.index("@0,0") if not self.use_canvas() else None
+        self.text.configure(font=("Georgia", round(READER_FONT_SIZE * zoom)))
+        if first_visible is not None:
+            self.text.yview(first_visible)
+        else:
+            if self.pdf_geometry:
+                self.pdf_zoom_anchor = (event.x, event.y, *self.pdf_point(event.x, event.y))
+            self.resize_pdf()
+        return "break"
 
     def scroll_pdf(self, event):
         step = -int(event.delta / 120)
@@ -838,11 +882,13 @@ class App:
     def hit_pdf(self, event):
         if not self.pdf_geometry:
             return None
-        _, _, left, top, sx, sy = self.pdf_geometry
-        x = (self.canvas.canvasx(event.x) - left) / sx
-        y = (self.canvas.canvasy(event.y) - top) / sy
+        x, y = self.pdf_point(event.x, event.y)
         return next((word for word in self.unit.words if word.box[0] <= x <= word.box[2]
                      and word.box[1] <= y <= word.box[3]), None)
+
+    def pdf_point(self, x, y):
+        _, _, left, top, sx, sy = self.pdf_geometry
+        return (self.canvas.canvasx(x) - left) / sx, (self.canvas.canvasy(y) - top) / sy
 
     def begin_pdf_selection(self, event):
         self.canvas.focus_set()
@@ -859,9 +905,7 @@ class App:
             self.selection = (min(word.start, self.drag_word.start), max(word.end, self.drag_word.end))
             self.refresh_marks()
 
-    def capture_pdf_at(self, event, gesture):
-        if self.gesture.get() != gesture:
-            return None
+    def capture_pdf_at(self, event):
         word = self.hit_pdf(event)
         if word:
             raw = self.unit.text[word.start:word.end]
@@ -870,8 +914,8 @@ class App:
                 self.save_range(word.start + match.start(), word.start + match.end())
         return "break"
 
-    def capture_text_at(self, event, gesture):
-        if self.gesture.get() != gesture or self.unit is None:
+    def capture_text_at(self, event):
+        if self.unit is None:
             return None
         cursor = self.text.index(f"@{event.x},{event.y}")
         box = self.text.bbox(cursor)
@@ -983,7 +1027,8 @@ class App:
             return
         if self.card is None:
             label(body, "收藏一个生词", size=15, bold=True).pack(fill="x", pady=(9, 6))
-            label(body, self.gesture_caption(), fg=MUTED, justify="left", wraplength=275).pack(fill="x")
+            label(body, "左键双击收藏单词。拖选短语后，按住 Ctrl 双击左键收藏。",
+                  fg=MUTED, justify="left", wraplength=275).pack(fill="x")
             return
         card = self.card
         actions = tk.Frame(body, bg=PAPER)
@@ -1230,9 +1275,9 @@ class App:
             self.refresh_table()
 
     def refresh_count(self):
-        total = len(self.store.cards())
+        total = len(group_cards(self.store.cards()))
         due = len(self.store.cards(due_only=True))
-        self.counter.configure(text=f"{total} 张词卡  ·  {due} 张待复习")
+        self.counter.configure(text=f"{total} 张词卡  ·  {due} 次待复习")
 
     def card_location(self, card):
         if card.doc_key.startswith("external:"):
@@ -1246,19 +1291,23 @@ class App:
         return f"{card.title} · 第 {card.unit + 1} {unit}"
 
     def refresh_table(self, select_ids=None, *, fallback_index=None):
-        selected = self.tree.selection() if select_ids is None else tuple(map(str, select_ids))
+        selected = set(self.tree.selection() if select_ids is None else map(str, select_ids))
         focus = self.tree.focus()
         self.tree.delete(*self.tree.get_children())
-        cards = self.store.cards(exam=self.filter.get())
-        self.table_cards = {str(card.id): card for card in cards}
-        for card in cards:
-            summary = " ".join(card.meaning.split()) or "待补充"
-            self.tree.insert("", "end", iid=str(card.id), values=(
-                card.term, summary, card.exam, self.card_location(card),
+        groups = group_cards(self.store.cards(exam=self.filter.get()))
+        self.table_groups = {str(group.card.id): group for group in groups}
+        visible = []
+        for item, group in self.table_groups.items():
+            summary = " ".join(group.meaning.split()) or "待补充"
+            exams = "、".join(dict.fromkeys(card.exam for card in group.cards if card.exam))
+            source = self.document_card(group) or group.card
+            self.tree.insert("", "end", iid=item, values=(
+                group.card.term, group.capture_count, summary, exams, self.card_location(source),
             ))
-        visible = [item for item in selected if item in self.table_cards]
-        if not visible and cards and fallback_index is not None:
-            visible = [str(cards[min(fallback_index, len(cards) - 1)].id)]
+            if any(str(card.id) in selected for card in group.cards):
+                visible.append(item)
+        if not visible and groups and fallback_index is not None:
+            visible = [str(groups[min(fallback_index, len(groups) - 1)].card.id)]
         if visible:
             item = focus if focus in visible else visible[0]
             self.tree.selection_set(*visible)
@@ -1266,14 +1315,21 @@ class App:
             self.tree.see(item)
         self.refresh_card_actions()
 
+    @staticmethod
+    def document_card(group):
+        return next((card for card in group.cards if card.path and not card.doc_key.startswith("external:")), None)
+
+    def selected_document_card(self):
+        selected = self.tree.selection()
+        group = self.table_groups.get(selected[0]) if len(selected) == 1 else None
+        return self.document_card(group) if group else None
+
     def refresh_card_actions(self):
         selected = self.tree.selection()
-        card = self.table_cards.get(selected[0]) if len(selected) == 1 else None
         self.delete_button.configure(state="normal" if selected else "disabled")
         self.undo_button.configure(state="normal" if self.last_deleted else "disabled")
-        can_jump = card and card.path and not card.doc_key.startswith("external:")
-        self.jump_button.configure(state="normal" if can_jump else "disabled")
-        caption = f"{len(self.table_cards)} 张词卡" if self.table_cards else "当前筛选下没有词卡"
+        self.jump_button.configure(state="normal" if self.selected_document_card() else "disabled")
+        caption = f"{len(self.table_groups)} 张词卡" if self.table_groups else "当前筛选下没有词卡"
         if selected:
             caption += f"  ·  已选 {len(selected)} 张"
         if self.card_action:
@@ -1292,15 +1348,17 @@ class App:
         if self.view != "cards" or not selected:
             return "break"
         first = min(self.tree.index(item) for item in selected)
+        card_ids = (card.id for item in selected for card in self.table_groups[item].cards)
         try:
-            deleted = self.store.delete_cards(int(item) for item in selected)
+            deleted = self.store.delete_cards(card_ids)
         except sqlite3.Error:
             self.card_action = "删除失败，请重试"
             self.refresh_card_actions()
             return "break"
         if deleted:
             self.last_deleted = deleted
-            self.card_action = f"已删除 {len(deleted)} 张，可撤销本批"
+            groups = group_cards(item.card for item in deleted)
+            self.card_action = f"已删除 {len(groups)} 张，可撤销本批"
             self.sync_card_changes({item.card.id for item in deleted})
         self.refresh_table(fallback_index=first)
         self.tree.focus_set()
@@ -1319,9 +1377,10 @@ class App:
             return "break"
         duplicates = len(self.last_deleted) - len(restored)
         self.last_deleted = ()
-        self.card_action = f"已恢复 {len(restored)} 张"
+        groups = group_cards(self.store.get_card(card_id) for card_id in restored)
+        self.card_action = f"已恢复 {len(groups)} 张"
         if duplicates:
-            self.card_action += f"，{duplicates} 张已重新收藏"
+            self.card_action += f"，{duplicates} 处已重新收藏"
         self.sync_card_changes()
         self.refresh_table(restored)
         self.tree.focus_set()
@@ -1347,8 +1406,7 @@ class App:
         self.refresh_count()
 
     def jump_selected(self):
-        selected = self.tree.selection()
-        card = self.table_cards.get(selected[0]) if len(selected) == 1 else None
+        card = self.selected_document_card()
         if card:
             self.jump_to(card)
 
@@ -1376,10 +1434,16 @@ class App:
         if self.use_canvas() and self.pdf_geometry:
             word = next((item for item in self.unit.words if item.end > card.start and item.start < card.end), None)
             if word:
-                _, _, _, top, _, sy = self.pdf_geometry
+                _, _, left, top, sx, sy = self.pdf_geometry
                 height = top + self.pdf_photo.height() + 17
                 target = top + word.box[1] * sy - 45
                 self.canvas.yview_moveto(max(0, target / height))
+                view_left = self.canvas.canvasx(0)
+                view_width = self.canvas.winfo_width()
+                word_left = left + word.box[0] * sx
+                if word_left < view_left or left + word.box[2] * sx > view_left + view_width:
+                    width = max(view_width, left + self.pdf_photo.width() + 16)
+                    self.canvas.xview_moveto((word_left - 45) / width)
         elif not self.use_canvas():
             self.text.see(f"1.0+{card.start}c")
 
@@ -1437,10 +1501,18 @@ class App:
         self.root.destroy()
 
 
+def create_default_shortcut(executable):
+    try:
+        ensure_desktop_shortcut(executable)
+    except OSError:
+        # Desktop access is optional for running the reader.
+        pass
+
+
 def main():
     root = tk.Tk()
     try:
-        App(root, sys.argv[1] if len(sys.argv) > 1 else None)
+        app = App(root, sys.argv[1] if len(sys.argv) > 1 else None)
     except (OSError, sqlite3.Error) as error:
         root.withdraw()
         messagebox.showerror(
@@ -1450,6 +1522,10 @@ def main():
         )
         root.destroy()
         return
+    if sys.platform == "win32" and getattr(sys, "frozen", False) and not os.environ.get("ENGLISH_PICK_DATA"):
+        executable = Path(sys.executable).resolve()
+        if app.library != executable.parent / PORTABLE_DATA_NAME:
+            Thread(target=create_default_shortcut, args=(executable,), daemon=True).start()
     root.mainloop()
 
 

@@ -23,6 +23,11 @@ DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 MAX_TRANSLATION_CHARS = 3500
 REVIEW_INTERVALS = (1, 3, 7, 14, 30, 60)
 _DICTIONARY_PATH = Path(__file__).resolve().parent / "data" / "dictionary.sqlite3"
+_CARD_SELECT = """
+    SELECT cards.*, COALESCE(card_capture_counts.capture_count, 1) AS capture_count
+    FROM cards
+    LEFT JOIN card_capture_counts ON card_capture_counts.card_id = cards.id
+"""
 _PORTABLE_SETTINGS = {
     "exam": lambda value: isinstance(value, str) and value in EXAMS,
     "gesture": lambda value: isinstance(value, str) and value in ("右键双击", "左键双击", "选区快捷键"),
@@ -98,6 +103,24 @@ class Card:
     due_at: str
     review_count: int
     streak: int
+    capture_count: int = 1
+
+
+@dataclass(frozen=True)
+class CardGroup:
+    cards: tuple[Card, ...]
+
+    @property
+    def card(self) -> Card:
+        return self.cards[0]
+
+    @property
+    def capture_count(self) -> int:
+        return sum(card.capture_count for card in self.cards)
+
+    @property
+    def meaning(self) -> str:
+        return next((card.meaning for card in self.cards if card.meaning.strip()), "")
 
 
 @dataclass(frozen=True)
@@ -134,6 +157,15 @@ def _timestamp(value: datetime) -> str:
 
 def _normalized_text(value: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def group_cards(cards: Iterable[Card]) -> list[CardGroup]:
+    """Group equal surface forms while keeping the first card and input order."""
+    groups: dict[str | int, list[Card]] = {}
+    for card in cards:
+        key = dictionary_key(card.term) or _normalized_text(card.term) or card.id
+        groups.setdefault(key, []).append(card)
+    return [CardGroup(tuple(members)) for members in groups.values()]
 
 
 def _external_key(term: str, context: str, cloze: str, source: CardSource) -> str:
@@ -197,6 +229,10 @@ class StudyStore:
                 range_id TEXT NOT NULL,
                 provider TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS card_capture_counts (
+                card_id INTEGER PRIMARY KEY REFERENCES cards (id) ON DELETE CASCADE,
+                capture_count INTEGER NOT NULL CHECK (capture_count >= 1)
+            );
             """
         )
 
@@ -221,18 +257,18 @@ class StudyStore:
         with self._connection:
             return self._save(
                 doc_key, path, title, unit, start, end, term, context, cloze, exam,
-                meaning, lemma, phonetic, tags,
+                meaning, lemma, phonetic, tags, count_repeat=True,
             )
 
     def _save(
         self, doc_key, path, title, unit, start, end, term, context, cloze, exam,
-        meaning, lemma, phonetic, tags,
+        meaning, lemma, phonetic, tags, *, count_repeat=False,
     ) -> Card:
         if unit < 0 or start < 0 or end <= start or not term.strip():
             raise ValueError("词卡的位置或取词内容无效。")
         assigned_exam = exam if exam in EXAMS else ""
         tags = " ".join(tag for tag in EXAMS if tag in tags)
-        self._connection.execute(
+        inserted = self._connection.execute(
             """
             INSERT INTO cards
                 (doc_key, path, title, unit, start, end, term, context, cloze,
@@ -247,9 +283,18 @@ class StudyStore:
             ),
         )
         row = self._connection.execute(
-            "SELECT * FROM cards WHERE doc_key = ? AND unit = ? AND start = ? AND end = ?",
+            _CARD_SELECT + "WHERE doc_key = ? AND unit = ? AND start = ? AND end = ?",
             (doc_key, unit, start, end),
         ).fetchone()
+        if count_repeat and not inserted.rowcount:
+            self._connection.execute(
+                """
+                INSERT INTO card_capture_counts (card_id, capture_count) VALUES (?, 2)
+                ON CONFLICT (card_id) DO UPDATE SET capture_count = capture_count + 1
+                """,
+                (row["id"],),
+            )
+            return self.get_card(row["id"])
         return _card(row)
 
     def save_external(
@@ -312,11 +357,11 @@ class StudyStore:
             arguments.append(_timestamp(_now()))
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
         order = "due_at, id" if due_only else "id DESC"
-        rows = self._connection.execute(f"SELECT * FROM cards{where} ORDER BY {order}", arguments)
+        rows = self._connection.execute(_CARD_SELECT + f"{where} ORDER BY {order}", arguments)
         return [_card(row) for row in rows]
 
     def get_card(self, card_id: int) -> Card:
-        row = self._connection.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
+        row = self._connection.execute(_CARD_SELECT + "WHERE id = ?", (card_id,)).fetchone()
         if row is None:
             raise KeyError(card_id)
         return _card(row)
@@ -330,7 +375,7 @@ class StudyStore:
         with self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             for card_id in requested:
-                row = self._connection.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
+                row = self._connection.execute(_CARD_SELECT + "WHERE id = ?", (card_id,)).fetchone()
                 if row is not None:
                     deleted.append(DeletedCard(_card(row), self.get_source(card_id)))
                     self._connection.execute("DELETE FROM cards WHERE id = ?", (card_id,))
@@ -348,6 +393,7 @@ class StudyStore:
             for snapshot in batch:
                 card = snapshot.card
                 fields = asdict(card)
+                capture_count = fields.pop("capture_count")
                 fields["tags"] = " ".join(card.tags)
                 if self._connection.execute("SELECT 1 FROM cards WHERE id = ?", (card.id,)).fetchone():
                     fields["id"] = None
@@ -367,6 +413,11 @@ class StudyStore:
                     card_id = cursor.lastrowid
                     if snapshot.source is not None:
                         self._save_source(card_id, snapshot.source)
+                    if capture_count > 1:
+                        self._connection.execute(
+                            "INSERT INTO card_capture_counts (card_id, capture_count) VALUES (?, ?)",
+                            (card_id, capture_count),
+                        )
                     restored.append(card_id)
         return tuple(restored)
 

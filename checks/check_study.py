@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import io
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -26,7 +29,8 @@ class StudyChecks(unittest.TestCase):
                       "unit": 0, "term": "evidence", "context": context,
                       "cloze": "▁▁▁▁ needs evidence.", "exam": "高考", "tags": ("四级", "六级")}
             first = store.save(**values, start=0, end=8)
-            self.assertEqual(store.save(**values, start=0, end=8).id, first.id)
+            repeated = store.save(**values, start=0, end=8)
+            self.assertEqual((first.capture_count, repeated.id, repeated.capture_count), (1, first.id, 2))
             second = store.save(**values, start=15, end=23)
             self.assertNotEqual(second.id, first.id)
             version = store.save(**(values | {"doc_key": "changed"}), start=0, end=8)
@@ -44,10 +48,76 @@ class StudyChecks(unittest.TestCase):
                 self.assertEqual(store.cards("abc", "考研"), [])
                 self.assertEqual(len(store.cards("abc", "六级")), 2)
                 record = store.cards("abc", "高考")[-1]
-                self.assertEqual((record.meaning, record.review_count), ("证据", 1))
+                self.assertEqual((record.meaning, record.review_count, record.capture_count), ("证据", 1, 2))
                 self.assertEqual(store.review(first.id, remembered=False).streak, 0)
             finally:
                 store.close()
+
+    def test_capture_counts_preserve_old_database_and_increment_concurrently(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "study.db"
+            args = ("abc", "learning.pdf", "learning", 0, 0, 8, "evidence", "Evidence.", "____.", "高考")
+            with closing(study.StudyStore(path)) as store:
+                original = store.save(*args)
+            with closing(sqlite3.connect(path)) as old_store:
+                old_store.execute("DROP TABLE card_capture_counts")
+                old_store.commit()
+                old_columns = [row[1] for row in old_store.execute("PRAGMA table_info(cards)")]
+
+            with closing(study.StudyStore(path)) as store:
+                self.assertEqual(store.get_card(original.id).capture_count, 1)
+
+            def capture_repeatedly(_):
+                with closing(study.StudyStore(path)) as store:
+                    return [store.save(*args).id for _ in range(12)]
+
+            with ThreadPoolExecutor(max_workers=3) as executor:
+                self.assertEqual(list(executor.map(capture_repeatedly, range(3))), [[original.id] * 12] * 3)
+            with closing(study.StudyStore(path)) as store:
+                self.assertEqual(store.get_card(original.id).capture_count, 37)
+                self.assertEqual(len(store.cards()), 1)
+            with closing(sqlite3.connect(path)) as old_store:
+                self.assertEqual([row[1] for row in old_store.execute("PRAGMA table_info(cards)")], old_columns)
+                self.assertEqual(old_store.execute("SELECT count(*) FROM cards").fetchone()[0], 1)
+
+    def test_grouping_uses_surface_form_and_first_nonblank_meaning(self):
+        with closing(study.StudyStore(":memory:")) as store:
+            evidence = store.save("abc", "file.pdf", "file", 0, 0, 8, "Evidence", "Evidence.", "____.", "四级", " ")
+            proof = store.save("abc", "file.pdf", "file", 0, 10, 18, " evidence! ", "Evidence!", "____!", "考研", "证据")
+            proof = store.save("abc", "file.pdf", "file", 0, 10, 18, " evidence! ", "Evidence!", "____!", "考研")
+            past = store.save_external("Maintained", "维持过", lemma="maintain", range_id="different")
+            present = store.save_external("Maintain", "维持", lemma="maintain", range_id="next")
+            punctuation = store.save_external("???", range_id="legacy")
+            other_punctuation = store.save_external("!", range_id="legacy")
+            groups = study.group_cards(iter([evidence, past, proof, present, punctuation, other_punctuation]))
+            self.assertEqual([group.card for group in groups], [evidence, past, present, punctuation, other_punctuation])
+            self.assertEqual(groups[0].cards, (evidence, proof))
+            self.assertEqual((groups[0].capture_count, groups[0].meaning), (3, "证据"))
+            self.assertEqual((groups[1].capture_count, groups[1].meaning), (1, "维持过"))
+            self.assertEqual(groups[3].meaning, "")
+
+    def test_capture_counts_round_trip_in_learning_snapshot_and_undo(self):
+        with closing(study.StudyStore(":memory:")) as store, closing(study.StudyStore(":memory:")) as portable:
+            args = ("abc", "file.pdf", "file", 0, 0, 8, "evidence", "Evidence.", "____.", "四级", "证据")
+            store.save(*args)
+            counted = store.save(*args)
+            external = store.save_external("Evidence", "证据", source_app="Reader")
+            self.assertEqual(store.save_external("Evidence", "新义", source_app="Reader"), external)
+            self.assertEqual(external.capture_count, 1)
+
+            snapshots, _ = store.learning_snapshot()
+            portable.restore_cards(snapshots)
+            self.assertEqual(portable.cards(), [external, counted])
+            self.assertEqual(portable.get_source(external.id), store.get_source(external.id))
+            latest = portable.save(*args)
+            self.assertEqual(portable.restore_cards(snapshots), ())
+            self.assertEqual(portable.get_card(counted.id), latest)
+
+            deleted = store.delete_cards([counted.id])
+            self.assertEqual(deleted[0].card.capture_count, 2)
+            self.assertEqual(store._connection.execute("SELECT count(*) FROM card_capture_counts").fetchone()[0], 0)
+            self.assertEqual(store.restore_cards(deleted), (counted.id,))
+            self.assertEqual(store.get_card(counted.id), counted)
 
     def test_lexicon_normalization_and_inherited_reference_tags(self):
         lexicon = study.Lexicon()
