@@ -11,7 +11,9 @@ from html import unescape
 from http.client import HTTPException
 import json
 import re
+from secrets import randbelow
 import sys
+from threading import Lock
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit, urlunsplit
@@ -23,6 +25,10 @@ from study import DEFAULT_MODEL, MAX_TRANSLATION_CHARS, TranslationError, transl
 
 _YOUDAO_URL = "https://openapi.youdao.com/api"
 _YOUDAO_DICTIONARY_URL = "https://dict.youdao.com/result"
+_BAIDU_URL = "https://fanyi-api.baidu.com/api/trans/vip/translate"
+_BAIDU_LABEL = "百度翻译"
+_BAIDU_REQUEST_LOCK = Lock()
+_baidu_last_request_start: float | None = None
 _AZURE_URL = "https://api.cognitive.microsofttranslator.com/translate?api-version=3.0&from=en&to=zh-Hans"
 _MYMEMORY_URL = "https://api.mymemory.translated.net/get"
 _MYMEMORY_LABEL = "免费联网翻译"
@@ -41,10 +47,12 @@ _RESPONSE_LIMIT = 1024 * 1024
 _SECRET_PREFIX = "dpapi:v1:"
 _CRYPTPROTECT_UI_FORBIDDEN = 0x1
 _SETTINGS_KEY = "translation_settings_v1"
-_SECRET_FIELDS = ("youdao_app_key", "youdao_secret", "azure_key", "compatible_key")
+_SECRET_FIELDS = ("youdao_app_key", "youdao_secret", "azure_key", "compatible_key", "baidu_app_id", "baidu_secret")
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
-_PROVIDERS = ("dictionary", "mymemory", "ollama", "youdao", "azure", "compatible")
+_PROVIDERS = ("dictionary", "mymemory", "ollama", "youdao", "baidu", "azure", "compatible")
 MYMEMORY_MAX_BYTES = 500
+YOUDAO_MAX_CHARS = 5000
+BAIDU_STANDARD_MAX_CHARS = 1000
 TEST_SENTENCE = "I am learning English."
 
 
@@ -60,6 +68,8 @@ class TranslationSettings:
     compatible_base_url: str = ""
     compatible_model: str = ""
     compatible_key: str = field(default="", repr=False)
+    baidu_app_id: str = field(default="", repr=False)
+    baidu_secret: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -205,6 +215,67 @@ def _youdao(text: str, app_key: str, secret: str) -> str:
     raise TranslationError("有道智云未返回中文译文。")
 
 
+def _baidu(text: str, app_id: str, secret: str) -> str:
+    salt = str(randbelow(10_000_000_000))
+    try:
+        signed_data = f"{app_id}{text}{salt}{secret}".encode("utf-8")
+    except UnicodeError:
+        raise TranslationError("所选文字中含有无法编码的字符，请重新选择。") from None
+    signature = hashlib.md5(signed_data, usedforsecurity=False).hexdigest()
+    body = urlencode({
+        "q": text, "from": "en", "to": "zh", "appid": app_id, "salt": salt, "sign": signature,
+    })
+    request = Request(
+        _BAIDU_URL, data=body.encode("ascii"),
+        headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8", "Accept": "application/json"},
+        method="POST",
+    )
+    payload = _baidu_request(request)
+    if not isinstance(payload, dict):
+        raise TranslationError("百度翻译返回了无法读取的数据。")
+
+    code = str(payload.get("error_code", "52000"))
+    if code != "52000":
+        errors = {
+            "52001": "请求超时，请稍后重试",
+            "52002": "服务暂时不可用，请稍后重试",
+            "52003": "鉴权失败，请检查 APP ID 并确认已开通通用文本翻译 API",
+            "54000": "请求参数无效，请重新选择待译文字",
+            "54001": "签名验证失败，请检查 APP ID 和密钥",
+            "54003": "请求频率受限，请稍后重试",
+            "54004": "账号余额不足，请到百度翻译开放平台查看余额与用量",
+            "54005": "长文本请求频率受限，请稍后重试或缩短待译文字",
+            "58000": "当前 IP 不在允许列表，请检查百度翻译开放平台设置",
+            "58001": "当前服务不支持该语种，请检查所开通的服务",
+            "58002": "通用文本翻译服务不可用，请检查是否已开通",
+            "58003": "当前 IP 的请求受限，请到百度翻译开放平台查看",
+        }
+        raise TranslationError(f"百度翻译{errors.get(code, '未完成，请检查服务状态或稍后重试')}。")
+
+    translations = payload.get("trans_result")
+    if not isinstance(translations, list):
+        raise TranslationError("百度翻译返回了无法读取的数据。")
+    try:
+        translated = "\n".join(entry["dst"] for entry in translations)
+    except (KeyError, TypeError):
+        raise TranslationError("百度翻译返回了无法读取的数据。") from None
+    if "\ufffd" in translated or _RESPONSE_PAGE_TAG.search(translated):
+        raise TranslationError("百度翻译返回的译文无法正常显示。")
+    return _chinese_result(translated, _BAIDU_LABEL)
+
+
+def _baidu_request(request: Request):
+    """Pace signed sends to one request per second in this process."""
+    global _baidu_last_request_start
+    with _BAIDU_REQUEST_LOCK:
+        if _baidu_last_request_start is not None:
+            wait = 1.0 - (time.monotonic() - _baidu_last_request_start)
+            if wait > 0:
+                time.sleep(wait)
+        _baidu_last_request_start = time.monotonic()
+        return _request_json(request, _BAIDU_LABEL)
+
+
 def _validate_azure(key: str, region: str) -> None:
     if not re.fullmatch(r"[\x21-\x7e]{1,256}", key):
         raise TranslationError("Azure 翻译密钥格式无效。")
@@ -304,6 +375,12 @@ def validate_settings(config: TranslationSettings) -> None:
     elif config.provider == "youdao":
         if not config.youdao_app_key.strip() or not config.youdao_secret.strip():
             raise TranslationError("请同时填写有道智云的应用 ID 和应用密钥。")
+    elif config.provider == "baidu":
+        credentials = (config.baidu_app_id.strip(), config.baidu_secret.strip())
+        if not all(credentials):
+            raise TranslationError("请同时填写百度翻译开放平台的 APP ID 和密钥。")
+        if any(char.isspace() or not char.isprintable() for value in credentials for char in value):
+            raise TranslationError("百度翻译的 APP ID 或密钥格式无效，请检查粘贴的内容。")
     elif config.provider == "azure":
         if not config.azure_key.strip():
             raise TranslationError("请填写 Azure 翻译密钥。")
@@ -331,10 +408,13 @@ def translate_selected(text: str, config: TranslationSettings, local_model, *,
         return TranslationResult(_mymemory(submitted), provider)
     if not submitted:
         raise TranslationError("没有可翻译的文字。")
-    if len(submitted) > MAX_TRANSLATION_CHARS:
-        raise TranslationError(f"待译文字超过 {MAX_TRANSLATION_CHARS} 字符，请分段翻译。")
+    limit = {"baidu": BAIDU_STANDARD_MAX_CHARS, "youdao": YOUDAO_MAX_CHARS}.get(provider, MAX_TRANSLATION_CHARS)
+    if len(submitted) > limit:
+        raise TranslationError(f"待译文字超过 {limit} 字符，请分段翻译。")
     if provider == "youdao":
         result = _youdao(submitted, config.youdao_app_key.strip(), config.youdao_secret.strip())
+    elif provider == "baidu":
+        result = _baidu(submitted, config.baidu_app_id.strip(), config.baidu_secret.strip())
     elif provider == "azure":
         result = _azure(submitted, config.azure_key.strip(), config.azure_region.strip())
     elif provider == "compatible":

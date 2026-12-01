@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+from contextlib import closing
+from functools import lru_cache
 import hashlib
 import os
 import re
+import sqlite3
 import sys
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
+from statistics import median
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 from zlib import error as DecompressionError
@@ -35,6 +40,18 @@ class Unit:
     width: float = 0
     height: float = 0
     block_breaks: tuple[int, ...] = ()
+    inferred_spaces: tuple[int, ...] = ()
+
+    def readable_text(self, start: int = 0, end: int | None = None) -> str:
+        """Display a raw slice with inferred PDF spaces inside its bounds."""
+        start, end, _ = slice(start, end).indices(len(self.text))
+        boundaries = self.inferred_spaces
+        first = bisect_right(boundaries, start)
+        last = bisect_left(boundaries, end)
+        if first >= last:
+            return self.text[start:end]
+        points = (start, *boundaries[first:last], end)
+        return " ".join(self.text[left:right] for left, right in zip(points, points[1:]))
 
 
 class _PdfPages(Sequence[Unit]):
@@ -100,18 +117,118 @@ class Document:
 
 
 _ENGLISH_WORD_RE = re.compile(r"[A-Za-z]+(?:[’'-][A-Za-z]+)*")
+_ENGLISH_ALPHABET = re.compile(r"[A-Za-z]+")
+_PDF_LINKING_WORDS = frozenset(
+    "a all an and another are as at be both but by can could did do does each for from had has have he her him "
+    "his how i if in into is it its many me most much my no not of on only or our she so some than that "
+    "the their them then there these they "
+    "this those to too us was we were what when where which who will with would you your".split()
+)
+_PDF_AFFIXES = frozenset(
+    "anti auto bio counter dis hood hypo ible inter ling logy ment micro mono multi ness non ology "
+    "poly post pre psych re semi ship sub super tele tion ultra un".split()
+)
+
+
+@lru_cache(maxsize=1)
+def _pdf_dictionary() -> frozenset[str]:
+    path = Path(__file__).resolve().parent / "data" / "dictionary.sqlite3"
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
+            return frozenset(term for (term,) in connection.execute("SELECT term FROM entries"))
+    except sqlite3.Error:
+        return frozenset()
+
+
+@lru_cache(maxsize=8192)
+def _dictionary_breaks(word: str) -> tuple[int, ...]:
+    """Infer a split only when local dictionary evidence is unambiguous."""
+    lower = word.lower()
+    if not 5 <= len(word) <= 64 or word[1:] != lower[1:]:
+        return ()
+    dictionary = _pdf_dictionary()
+    if not dictionary or lower in dictionary:
+        return ()
+
+    @lru_cache(maxsize=None)
+    def partitions(start: int, remaining: int) -> tuple[tuple[int, tuple[str, ...]], ...]:
+        if start == len(lower):
+            return ((0, ()),)
+        if not remaining:
+            return ()
+        results = []
+        for end in range(start + 1, len(lower) + 1):
+            term = lower[start:end]
+            if term in _PDF_AFFIXES or term not in dictionary:
+                continue
+            if len(term) < 3 and term not in _PDF_LINKING_WORDS:
+                continue
+            # Short dictionary entries often include abbreviations. Prefer whole words
+            # and common sentence words over breaking a token into several fragments.
+            penalty = 3 if term in _PDF_LINKING_WORDS else (7 if len(term) == 3 else 5)
+            for tail_penalty, tail in partitions(end, remaining - 1):
+                results.append((penalty + tail_penalty, (term, *tail)))
+        return tuple(sorted(results)[:2])
+
+    alternatives = partitions(0, 8)
+    if not alternatives or (len(alternatives) > 1 and alternatives[1][0] - alternatives[0][0] < 2):
+        return ()
+    _, terms = alternatives[0]
+    known_phrase = " ".join(terms) in dictionary
+    has_link = any(term in _PDF_LINKING_WORDS for term in terms)
+    if not known_phrase and not has_link and (len(terms) < 3 or min(map(len, terms)) < 4):
+        return ()
+    if word[0].isupper() and not known_phrase and terms[0] not in _PDF_LINKING_WORDS:
+        if len(terms) < 3 or not has_link:
+            return ()
+    offsets = []
+    total = 0
+    for term in terms[:-1]:
+        total += len(term)
+        offsets.append(total)
+    return tuple(offsets)
 
 
 def _pdf_character_words(text_page):
     words = {}
     for block in text_page.extractRAWDICT()["blocks"]:
         for line_index, line in enumerate(block.get("lines", ())):
-            chars = (char for span in line["spans"] for char in span["chars"])
-            tokens = (tuple(group) for is_space, group in groupby(chars, lambda char: char["c"].isspace())
+            chars = ((char, span["size"]) for span in line["spans"] for char in span["chars"])
+            tokens = (tuple(group) for is_space, group in groupby(chars, lambda item: item[0]["c"].isspace())
                       if not is_space)
             for word_index, token in enumerate(tokens):
-                words[block["number"], line_index, word_index] = token
+                words[block["number"], line_index, word_index] = token, line["dir"]
     return words
+
+
+def _visual_breaks(chars, direction):
+    """Find clear spacing outliers on the text baseline, even on rotated pages."""
+    dx, dy = direction
+    # Project the axis-aligned boxes only for nearly horizontal or vertical writing.
+    if len(chars) < 4 or min(abs(dx), abs(dy)) > 0.01:
+        return ()
+    axis = 0 if abs(dx) > abs(dy) else 1
+    sign = 1 if direction[axis] > 0 else -1
+    leading, trailing = (axis, axis + 2) if sign > 0 else (axis + 2, axis)
+    gaps = []
+    for (left, left_size), (right, right_size) in zip(chars, chars[1:]):
+        size = min(left_size, right_size)
+        gap = sign * (right["bbox"][leading] - left["bbox"][trailing])
+        gaps.append(gap / size if size > 0 else 0)
+    # Compare to the spacing within this token so uniformly tracked headings stay intact.
+    threshold = max(0, median(gaps)) + 0.10
+    return tuple(index for index, gap in enumerate(gaps, 1) if gap >= threshold)
+
+
+def _word_breaks(word, chars, direction):
+    if not _ENGLISH_ALPHABET.fullmatch(word) or word.lower() in _pdf_dictionary():
+        return ()
+    measured = _visual_breaks(chars, direction)
+    points = (0, *measured, len(word))
+    inferred = set(measured)
+    for left, right in zip(points, points[1:]):
+        inferred.update(left + boundary for boundary in _dictionary_breaks(word[left:right]))
+    return tuple(sorted(inferred))
 
 
 def _read_page(page, index: int) -> Unit:
@@ -120,6 +237,7 @@ def _read_page(page, index: int) -> Unit:
     parts = []
     words = []
     block_breaks = []
+    inferred_spaces = []
     previous_line = None
     offset = 0
     rotation = page.rotation_matrix
@@ -138,19 +256,30 @@ def _read_page(page, index: int) -> Unit:
             offset += len(separator)
         parts.append(word)
         matches = list(_ENGLISH_WORD_RE.finditer(word))
-        if not matches or (len(matches) == 1 and matches[0].group() == word):
+        if not matches:
             bounds = pymupdf.Rect(x0, y0, x1, y1) * rotation
             words.append(PdfWord(offset, offset + len(word), tuple(bounds)))
         else:
             if character_words is None:
                 character_words = _pdf_character_words(text_page)
-            chars = character_words.get((block, line, word_index), ())
-            if "".join(char["c"] for char in chars) == word and len(chars) == len(word):
+            chars, direction = character_words.get((block, line, word_index), ((), (1, 0)))
+            if len(chars) == len(word) and "".join(char["c"] for char, _ in chars) == word:
                 for match in matches:
-                    bounds = pymupdf.Rect()
-                    for char in chars[match.start():match.end()]:
-                        bounds |= pymupdf.Rect(char["bbox"])
-                    words.append(PdfWord(offset + match.start(), offset + match.end(), tuple(bounds * rotation)))
+                    start, end = match.span()
+                    breaks = tuple(start + boundary for boundary in _word_breaks(
+                        match.group(), chars[start:end], direction
+                    ))
+                    if not breaks and start == 0 and end == len(word):
+                        bounds = pymupdf.Rect(x0, y0, x1, y1) * rotation
+                        words.append(PdfWord(offset, offset + len(word), tuple(bounds)))
+                        continue
+                    inferred_spaces.extend(offset + boundary for boundary in breaks)
+                    points = (start, *breaks, end)
+                    for left, right in zip(points, points[1:]):
+                        bounds = pymupdf.Rect()
+                        for char, _ in chars[left:right]:
+                            bounds |= pymupdf.Rect(char["bbox"])
+                        words.append(PdfWord(offset + left, offset + right, tuple(bounds * rotation)))
             elif len(matches) == 1:
                 match = matches[0]
                 bounds = pymupdf.Rect(x0, y0, x1, y1) * rotation
@@ -158,7 +287,8 @@ def _read_page(page, index: int) -> Unit:
         offset += len(word)
         previous_line = block, line
     return Unit(
-        f"第 {index + 1} 页", "".join(parts), tuple(words), page.rect.width, page.rect.height, tuple(block_breaks)
+        f"第 {index + 1} 页", "".join(parts), tuple(words), page.rect.width, page.rect.height, tuple(block_breaks),
+        tuple(inferred_spaces)
     )
 
 

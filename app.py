@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import bisect
 from dataclasses import replace
+from functools import lru_cache
 import os
 from pathlib import Path
 from queue import Empty, Queue
@@ -21,12 +22,14 @@ from desktop_shortcut import ensure_desktop_shortcut
 from local_model import LocalModel
 from portable import DATABASE_NAME, PORTABLE_DATA_NAME, create_portable_copy, export_cards
 from providers import (
-    MYMEMORY_MAX_BYTES, SecretError, load_settings, test_provider, translate_selected,
+    BAIDU_STANDARD_MAX_CHARS, MYMEMORY_MAX_BYTES, YOUDAO_MAX_CHARS,
+    SecretError, load_settings, test_provider, translate_selected,
     validate_settings, youdao_dictionary_url,
 )
 from providers import save_settings as save_settings_to_store
 from reader import DocumentError, open_document
 from study import EXAMS, Lexicon, StudyStore, TranslationError, group_cards, make_cloze
+from youdao_popup import open_youdao_popup
 
 
 INK = "#172c2a"
@@ -47,13 +50,15 @@ PROVIDERS = {
     "mymemory": "免费在线（免密钥）",
     "dictionary": "仅离线词典",
     "ollama": "本机 Ollama",
+    "baidu": "百度通用翻译",
     "youdao": "有道智云",
     "azure": "微软 Azure 翻译",
     "compatible": "OpenAI 兼容 API",
 }
 QUICK_PROVIDERS = ("mymemory", "dictionary")
-ADVANCED_PROVIDERS = ("ollama", "youdao", "azure", "compatible")
+ADVANCED_PROVIDERS = ("baidu", "youdao", "ollama", "azure", "compatible")
 ADVANCED_OPTION = "高级服务"
+TRANSLATION_LIMITS = {"baidu": BAIDU_STANDARD_MAX_CHARS, "youdao": YOUDAO_MAX_CHARS}
 EXPORT_FORMATS = {
     "CSV 表格": ("CSV", ".csv"),
     "Markdown": ("Markdown", ".md"),
@@ -64,6 +69,7 @@ PROVIDER_FIELDS = {
     "mymemory": (),
     "dictionary": (),
     "ollama": (("ollama_model", "已安装的模型名", False),),
+    "baidu": (("baidu_app_id", "应用 ID（APP ID）", False), ("baidu_secret", "应用密钥", True)),
     "youdao": (("youdao_app_key", "应用 ID（AppKey）", False), ("youdao_secret", "应用密钥（AppSecret）", True)),
     "azure": (("azure_key", "资源密钥（Key）", True), ("azure_region", "资源区域（Region）", False)),
     "compatible": (
@@ -77,7 +83,9 @@ PROVIDER_HELP = {
                  "https://mymemory.translated.net/doc/usagelimits.php"),
     "dictionary": ("内置词典可查常用词。可用「网页查词」在浏览器中查单词。", ""),
     "ollama": ("模型名需和本机 ollama list 显示的一致，例如 qwen3.5:4b。", "https://docs.ollama.com/windows"),
-    "youdao": ("在有道智云控制台创建应用并绑定文本翻译服务，填写其应用 ID 和应用密钥。",
+    "baidu": ("开通百度通用文本翻译，填写应用 ID 和密钥。标准版有月度免费额度，超额按平台规则计费。",
+              "https://fanyi-api.baidu.com/product/112"),
+    "youdao": ("在有道智云创建应用并绑定文本翻译服务。平台提供体验额度，实际用量按平台规则计费。",
                "https://ai.youdao.com/DOCSIRMA/html/trans/api/wbfy/index.html"),
     "azure": ("在 Azure 翻译资源的「密钥和终结点」页获取密钥和区域，例如 eastasia。",
               "https://learn.microsoft.com/en-us/azure/ai-services/translator/text-translation/reference/v3/translate"),
@@ -123,7 +131,8 @@ def button(parent, text, command, *, kind="quiet", **options):
     return result
 
 
-def source_context(text, start, end):
+def source_context(unit, start, end):
+    text = unit.text
     # A reflowed PDF line can end in a layout newline instead of punctuation.
     before = list(re.finditer(r"[.!?。！？]+(?:[\s”’]+|$)|\n{2,}", text[:start]))
     left = before[-1].end() if before else 0
@@ -131,23 +140,27 @@ def source_context(text, start, end):
     right = end + after.end() if after else len(text)
     left = max(left, start - 390)
     right = min(right, end + 390)
-    prefix = " ".join(text[left:start].split())
-    suffix = " ".join(text[end:right].split())
-    if start > left and text[start - 1].isspace() and prefix:
+    prefix = " ".join(unit.readable_text(left, start).split())
+    suffix = " ".join(unit.readable_text(end, right).split())
+    if prefix and (text[start - 1].isspace() or start in unit.inferred_spaces):
         prefix += " "
-    if end < right and text[end].isspace() and suffix:
+    if suffix and (text[end].isspace() or end in unit.inferred_spaces):
         suffix = " " + suffix
-    chosen = " ".join(text[start:end].split())
+    chosen = " ".join(unit.readable_text(start, end).split())
     return prefix + chosen + suffix, len(prefix)
 
 
 def translation_parts(text, limit=2700):
     remaining = text.strip()
     while len(remaining) > limit:
-        window = remaining[:limit]
-        ends = list(re.finditer(r"[.!?]\s+|\n+", window))
-        split = ends[-1].end() if ends and ends[-1].end() >= limit // 2 else window.rfind(" ")
-        if split < limit // 2:
+        window = remaining[:limit + 1]
+        ends = list(re.finditer(r"[.!?。！？](?=\s)|\n(?=\n)", window))
+        if not ends:
+            ends = list(re.finditer(r"[,;:，；：](?=\s)", window[limit // 2:]))
+            split = limit // 2 + ends[-1].end() if ends else window.rfind(" ")
+        else:
+            split = ends[-1].end()
+        if split <= 0:
             split = limit
         yield remaining[:split].strip()
         remaining = remaining[split:].strip()
@@ -195,6 +208,7 @@ class App:
         self.pdf_photo = None
         self.pdf_geometry = None
         self.pdf_zoom_anchor = None
+        self.text_space_positions = ()
         self.render_after = None
         self.jump_after = None
         self.page_cards = []
@@ -208,12 +222,14 @@ class App:
         self.settings_window = None
         self.recent = self.store.get_setting("recent", [])
         self.translation_cache = {}
+        self.translate_cached = lru_cache(maxsize=128)(translate_selected)
         self.translation_pending = set()
         self.focus_pending = {}
         self.last_deleted = ()
         self.card_action = ""
         self.right_tab = "word"
         self.translation_target = None
+        self.youdao = None
         self.table_groups = {}
         self.review_card = None
         self.review_revealed = False
@@ -386,7 +402,12 @@ class App:
         self.cn_tab.pack(side="left", padx=4)
         tk.Frame(parent, bg=LINE, height=1).pack(fill="x", padx=13)
         self.side_body = tk.Frame(parent, bg=PAPER)
-        self.side_body.pack(fill="both", expand=True, padx=16, pady=13)
+        self.side_youdao = tk.Frame(parent, bg=PAPER)
+        result_header = tk.Frame(self.side_youdao, bg=PAPER)
+        result_header.pack(fill="x", pady=(0, 6))
+        label(result_header, "中文译文", size=15, bold=True).pack(side="left")
+        button(result_header, "返回", self.close_web_translation).pack(side="right")
+        label(self.side_youdao, "有道翻译", fg=MUTED, size=9).pack(fill="x", pady=(0, 5))
         self.switch_side("word")
 
     def build_cards(self, parent):
@@ -576,7 +597,7 @@ class App:
         active_provider = self.translation_config.provider
         service = tk.StringVar(value=(ADVANCED_OPTION if active_provider in ADVANCED_PROVIDERS
                                       else PROVIDERS[active_provider]))
-        advanced = tk.StringVar(value=PROVIDERS[active_provider if active_provider in ADVANCED_PROVIDERS else "ollama"])
+        advanced = tk.StringVar(value=PROVIDERS[active_provider if active_provider in ADVANCED_PROVIDERS else "baidu"])
         ttk.Combobox(body, textvariable=service, values=(*quick_codes, ADVANCED_OPTION), state="readonly",
                      font=widget_font()).pack(fill="x", pady=(5, 9))
         advanced_box = ttk.Combobox(body, textvariable=advanced, values=tuple(advanced_codes), state="readonly",
@@ -684,6 +705,7 @@ class App:
                 self.translation_revision += 1
                 self.translation_target = None
                 self.translation_cache.clear()
+                self.translate_cached.cache_clear()
                 self.focus_pending.clear()
             for key, value in (("auto_translate", self.auto.get()), ("model", config.ollama_model)):
                 self.store.set_setting(key, value)
@@ -810,7 +832,8 @@ class App:
         self.text.pack(side="left", fill="both", expand=True)
         self.text.configure(state="normal")
         self.text.delete("1.0", "end")
-        self.text.insert("1.0", self.unit.text or "本处没有可提取的文字。")
+        self.text_space_positions = tuple(offset + index for index, offset in enumerate(self.unit.inferred_spaces))
+        self.text.insert("1.0", self.unit.readable_text() or "本处没有可提取的文字。")
         self.text.configure(state="disabled")
         self.text.yview_moveto(0)
         self.refresh_marks()
@@ -906,13 +929,15 @@ class App:
             self.refresh_marks()
 
     def capture_pdf_at(self, event):
-        word = self.hit_pdf(event)
+        self.save_pdf_word(self.hit_pdf(event))
+        return "break"
+
+    def save_pdf_word(self, word):
         if word:
             raw = self.unit.text[word.start:word.end]
-            match = next(WORD_RE.finditer(raw), None)
+            match = WORD_RE.search(raw)
             if match:
                 self.save_range(word.start + match.start(), word.start + match.end())
-        return "break"
 
     def capture_text_at(self, event):
         if self.unit is None:
@@ -920,13 +945,17 @@ class App:
         cursor = self.text.index(f"@{event.x},{event.y}")
         box = self.text.bbox(cursor)
         if box and box[0] <= event.x < box[0] + box[2] and box[1] <= event.y < box[1] + box[3]:
-            offset = len(self.text.get("1.0", cursor))
-            line_start = self.unit.text.rfind("\n", 0, offset) + 1
-            start = self.text.index(f"1.0+{line_start}c")
-            line = self.text.get(start, f"{start} lineend")
-            for match in WORD_RE.finditer(line):
-                if match.start() <= offset - line_start < match.end():
-                    self.save_range(line_start + match.start(), line_start + match.end())
+            offset = self.raw_text_offset(cursor)
+            if self.document.is_pdf:
+                if not self.text.get(cursor).isspace():
+                    self.save_pdf_word(next((word for word in self.unit.words if word.start <= offset < word.end), None))
+                return "break"
+            text = self.unit.text
+            line_start = text.rfind("\n", 0, offset) + 1
+            line_end = text.find("\n", offset)
+            for match in WORD_RE.finditer(text, line_start, len(text) if line_end == -1 else line_end):
+                if match.start() <= offset < match.end():
+                    self.save_range(match.start(), match.end())
                     break
         return "break"
 
@@ -939,8 +968,17 @@ class App:
             return self.selection
         ranges = self.text.tag_ranges("sel")
         if ranges:
-            return tuple(len(self.text.get("1.0", endpoint)) for endpoint in ranges[:2])
+            return tuple(self.raw_text_offset(endpoint) for endpoint in ranges[:2])
         return self.selection
+
+    def raw_text_offset(self, index):
+        visible = len(self.text.get("1.0", index))
+        return visible - bisect.bisect_left(self.text_space_positions, visible)
+
+    def text_index(self, offset, *, end=False):
+        bisect_offset = bisect.bisect_left if end else bisect.bisect_right
+        visible = offset + bisect_offset(self.unit.inferred_spaces, offset)
+        return f"1.0+{visible}c"
 
     def capture_selection(self, event=None):
         if self.view != "reader" or not self.unit:
@@ -978,20 +1016,20 @@ class App:
         for tag in ("saved", "active"):
             self.text.tag_remove(tag, "1.0", "end")
         for card in self.page_cards:
-            self.text.tag_add("saved", f"1.0+{card.start}c", f"1.0+{card.end}c")
+            self.text.tag_add("saved", self.text_index(card.start), self.text_index(card.end, end=True))
         if self.selection:
             start, end = self.selection
-            self.text.tag_add("active", f"1.0+{start}c", f"1.0+{end}c")
+            self.text.tag_add("active", self.text_index(start), self.text_index(end, end=True))
 
     def save_range(self, start, end):
         original = self.unit.text[start:end]
         start += len(original) - len(original.lstrip())
         end -= len(original) - len(original.rstrip())
-        term = " ".join(self.unit.text[start:end].split())
+        term = " ".join(self.unit.readable_text(start, end).split())
         if not WORD_RE.search(term) or len(term) > 150:
             self.status.configure(text="请选择含英文的单词或短语，最多 150 个字符。")
             return
-        context, offset = source_context(self.unit.text, start, end)
+        context, offset = source_context(self.unit, start, end)
         entry = self.lexicon.lookup(term)
         card = self.store.save(
             self.document.key, str(self.document.path), self.document.title, self.index,
@@ -1019,6 +1057,14 @@ class App:
         self.refresh_side()
 
     def refresh_side(self):
+        if self.youdao and self.youdao[0] != self.translation_target:
+            self.discard_youdao()
+        if self.right_tab == "cn" and self.youdao:
+            self.side_body.pack_forget()
+            self.side_youdao.pack(fill="both", expand=True, padx=16, pady=13)
+            return
+        self.side_youdao.pack_forget()
+        self.side_body.pack(fill="both", expand=True, padx=16, pady=13)
         for child in self.side_body.winfo_children():
             child.destroy()
         body = self.side_body
@@ -1109,7 +1155,7 @@ class App:
             sample = DEMO_CN[self.index]
         if not show and sample is None and self.translation_config.provider != "ollama":
             return
-        self.request_translation(self.unit.text, (self.document.key, self.index, self.translation_revision), show, sample)
+        self.request_translation((self.document.key, self.index, self.translation_revision), show, sample)
 
     def is_demo_unit(self):
         return (
@@ -1125,35 +1171,76 @@ class App:
             return
         start, end = chosen
         identity = (self.document.key, self.index, self.translation_revision, start, end)
-        self.request_translation(self.unit.text[start:end], identity, True)
+        self.request_translation(identity, True)
 
-    def request_translation(self, source, identity, show, sample=None):
+    def translation_source(self, identity):
+        start, end = identity[-2:] if len(identity) == 5 else (0, len(self.unit.text))
+        bounds = (start, *(offset for offset in self.unit.block_breaks if start < offset < end), end)
+        parts = (" ".join(self.unit.readable_text(left, right).split()) for left, right in zip(bounds, bounds[1:]))
+        return "\n\n".join(part for part in parts if part)
+
+    def keyless_translation_limit(self, identity, source):
+        if self.translation_config.provider != "mymemory":
+            return None
+        if self.document.is_pdf and len(identity) != 5:
+            return "免费在线请在 PDF 中拖选短句。整页可用下方的有道翻译。"
+        if "\n\n" in source:
+            return "免费在线请在同一段内选短句。较长的选区可用下方的有道翻译。"
+        if len(source.encode("utf-8")) > MYMEMORY_MAX_BYTES:
+            return f"这段超过免费在线的 {MYMEMORY_MAX_BYTES} 字节上限，可用下方的有道翻译。"
+        return None
+
+    def request_translation(self, identity, show, sample=None):
+        source = self.translation_source(identity)
         if not source.strip():
             self.status.configure(text="当前内容没有可翻译文字。")
             return
-        if sample is None and self.translation_config.provider == "mymemory" and self.document.is_pdf:
-            if len(identity) != 5:
-                self.status.configure(text="请在 PDF 中拖选短句，再点击「翻译选区」。")
-                return
-            start, end = identity[-2:]
-            if any(start < offset < end for offset in self.unit.block_breaks):
-                self.status.configure(text="请在同一段内选择短句，再点击「翻译选区」。")
-                return
-            source = " ".join(source.split())
         self.translation_target = identity
         if sample is not None:
             self.translation_cache[identity] = (sample, None)
+        elif error := self.keyless_translation_limit(identity, source):
+            self.status.configure(text=error)
+            self.translation_cache[identity] = ("", error)
         elif identity not in self.translation_pending and (
             identity not in self.translation_cache or (show and self.translation_cache[identity][1])
         ):
             self.translation_cache.pop(identity, None)
             self.translation_pending.add(identity)
             config = self.translation_config
-            self.jobs.put((("unit", identity), lambda: self.run_translate(source, config)))
+            self.jobs.put((("unit", identity), lambda: self.run_translate(source, config, identity=identity)))
         if show:
             self.switch_side("cn")
         elif self.right_tab == "cn":
             self.refresh_side()
+
+    def open_web_translation(self, identity):
+        if self.unit is None or self.translation_target != identity:
+            return
+        if self.youdao and self.youdao[0] == identity:
+            self.switch_side("cn")
+            return
+        self.discard_youdao()
+        source = self.translation_source(identity)
+        host = tk.Frame(self.side_youdao, bg=PAPER)
+        host.pack(fill="both", expand=True)
+        try:
+            process = open_youdao_popup(source, self.library / "youdao-webview", parent_hwnd=host.winfo_id())
+        except OSError as error:
+            host.destroy()
+            messagebox.showerror("有道翻译未打开", str(error), parent=self.root)
+            return
+        self.youdao = (identity, host, process)
+        self.switch_side("cn")
+
+    def discard_youdao(self):
+        if self.youdao:
+            _, host, _ = self.youdao
+            self.youdao = None
+            host.destroy()
+
+    def close_web_translation(self):
+        self.discard_youdao()
+        self.refresh_side()
 
     def paint_translation(self, body):
         label(body, "中文译文", size=15, bold=True).pack(fill="x", pady=(3, 5))
@@ -1172,14 +1259,17 @@ class App:
         result, error = self.translation_cache.get(target, ("", None))
         if target in self.translation_pending:
             label(body, "正在翻译当前内容…", fg=MUTED).pack(fill="x")
+            button(body, "在右侧用有道翻译", lambda: self.open_web_translation(target)).pack(anchor="w", pady=9)
         elif error:
+            if self.translation_config.provider == "dictionary":
+                error = "当前使用离线词典。点击下方按钮，用有道翻译此处。"
             label(body, error, fg="#8e421d", justify="left", wraplength=275).pack(fill="x")
-            if selected:
-                start, end = target[-2:]
-                retry = lambda: self.request_translation(self.unit.text[start:end], target, True)
-            else:
-                retry = self.request_current_translation
-            button(body, "重试翻译", retry, kind="soft").pack(anchor="w", pady=9)
+            button(body, "在右侧用有道翻译", lambda: self.open_web_translation(target),
+                   kind="soft").pack(anchor="w", pady=(9, 3))
+            if self.translation_config.provider != "dictionary" and not self.keyless_translation_limit(
+                target, self.translation_source(target)
+            ):
+                button(body, "重试翻译", lambda: self.request_translation(target, True)).pack(anchor="w")
         elif result:
             scroll = ttk.Scrollbar(body, orient="vertical")
             scroll.pack(side="right", fill="y")
@@ -1190,10 +1280,18 @@ class App:
             scroll.configure(command=text.yview)
             text.pack(fill="both", expand=True)
 
-    def run_translate(self, source, config, focus=None):
+    def run_translate(self, source, config, focus=None, *, identity=None):
         if focus or config.provider == "mymemory":
-            return translate_selected(source, config, self.local_model, focus=focus).text
-        return "\n\n".join(translate_selected(part, config, self.local_model).text for part in translation_parts(source))
+            # Online dictionary requests only depend on the selected term.
+            request_text = focus if focus and config.provider != "ollama" else source
+            return self.translate_cached(request_text, config, self.local_model, focus=focus).text
+        parts = translation_parts(source, TRANSLATION_LIMITS.get(config.provider, 2700))
+        translated = []
+        for part in parts:
+            if identity is not None and identity != self.translation_target:
+                return None
+            translated.append(self.translate_cached(part, config, self.local_model).text)
+        return "\n\n".join(translated)
 
     def translation_worker(self):
         while (job := self.jobs.get()) is not None:
@@ -1210,9 +1308,16 @@ class App:
             except Exception as error:
                 self.events.put((key, "", str(error)))
             else:
-                self.events.put((key, result, None))
+                if result is None and key[0] == "unit":
+                    self.events.put((("skipped", key[1]), "", None))
+                else:
+                    self.events.put((key, result, None))
 
     def poll(self):
+        if self.youdao and self.youdao[2].poll() is not None:
+            self.discard_youdao()
+            self.status.configure(text="有道翻译已退出，可重新打开。")
+            self.refresh_side()
         while True:
             try:
                 (kind, identity), result, error = self.events.get_nowait()
@@ -1224,11 +1329,7 @@ class App:
             if kind == "skipped":
                 self.translation_pending.discard(identity)
                 if identity == self.translation_target and self.unit:
-                    source = self.unit.text
-                    if len(identity) == 5:
-                        start, end = identity[-2:]
-                        source = source[start:end]
-                    self.request_translation(source, identity, False)
+                    self.request_translation(identity, False)
                 continue
             if kind == "unit":
                 self.translation_pending.discard(identity)
@@ -1445,7 +1546,7 @@ class App:
                     width = max(view_width, left + self.pdf_photo.width() + 16)
                     self.canvas.xview_moveto((word_left - 45) / width)
         elif not self.use_canvas():
-            self.text.see(f"1.0+{card.start}c")
+            self.text.see(self.text_index(card.start))
 
     def show_review(self, keep_card=False):
         items = self.store.cards(exam=self.exam.get(), due_only=True)
@@ -1489,6 +1590,7 @@ class App:
         self.show_review()
 
     def close(self):
+        self.discard_youdao()
         for timer in (self.poll_after, self.render_after, self.jump_after):
             if timer is not None:
                 self.root.after_cancel(timer)

@@ -1,0 +1,113 @@
+html.youdao-inline,
+html.youdao-inline body {
+    margin: 0 !important;
+    min-width: 0 !important;
+    background: #fff !important;
+    color: #172c2a;
+}
+
+/* Fit the public page into the pane before focusing its real text editor. */
+html.youdao-inline #app :is(
+    .web-frame-container,
+    .web-frame-content-container,
+    .web-frame-inner-container,
+    .web-frame-content,
+    .web-frame-content-scroll-container,
+    .web-frame-inner-content,
+    .translate-tab-container,
+    .translate-tab-container > .tab-body,
+    #inputOriginal.TextTranslateContainer,
+    #TextTranslate,
+    #TextTranslate > .source,
+    #TextTranslate > .target
+) {
+    display: block !important;
+    box-sizing: border-box !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    overflow: visible !important;
+    background: #fff !important;
+    box-shadow: none !important;
+}
+
+html.youdao-inline #app :is(
+    .top-banner-outer-container,
+    .header-outer-container,
+    .web-frame-inner-container > .sidebar-container,
+    .dict-website-footer,
+    .index ~ .sticky-sidebar,
+    .web-frame-inner-content > .tab-header,
+    .translate-tab-container > .tab-header,
+    .web-frame-inner-content > .banner-outer-container,
+    .web-frame-inner-content > .text-translate-history-panel-container,
+    .translate-tab-container .download_ch,
+    #TextTranslate > .resizer,
+    #TextTranslate > .fixedBottomActionBar-border-box,
+    #TextTranslate > .source > .document-upload-entrance-container,
+    #TextTranslate > .target > .text-translate-top,
+    #TextTranslate > .target > .targetAction
+) {
+    display: none !important;
+}
+
+html.youdao-inline #TextTranslate #js_fanyi_input_outside_container {
+    box-sizing: border-box;
+    min-width: 0;
+    height: auto !important;
+    min-height: 0 !important;
+    margin: 0 !important;
+    padding: 0 12px !important;
+}
+
+html.youdao-inline #TextTranslate #js_fanyi_input {
+    min-height: 120px !important;
+    overflow-wrap: anywhere;
+}
+
+html.youdao-inline #TextTranslate #js_fanyi_output {
+    box-sizing: border-box !important;
+    width: 100% !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    padding: 8px 12px 12px !important;
+    overflow: visible !important;
+}
+
+/* The site calls the first of a comparison "original-translation".
+   On pages with a single translation it uses "current-translation". */
+html.youdao-inline.youdao-result-only #app #TextTranslate > .source,
+html.youdao-inline #js_fanyi_output > :is(.original-translation, .current-translation) > .translation-label-row,
+html.youdao-inline #js_fanyi_output > .translation-comparison-feedback,
+html.youdao-inline #js_fanyi_output:has(> .original-translation > .resultOutput) > .current-translation {
+    display: none !important;
+}
+
+html.youdao-inline #js_fanyi_output > :is(.original-translation, .current-translation) {
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+}
+
+html.youdao-inline #js_fanyi_output .resultOutput :is(p, span) {
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", sans-serif !important;
+    font-size: 15px !important;
+    line-height: 1.75 !important;
+    color: #172c2a !important;
+    overflow-wrap: anywhere;
+}
+
+html.youdao-inline.youdao-result-only
+    #js_fanyi_output:has(> .current-translation:only-child:empty)::before {
+    content: "有道译文尚未显示。";
+    color: #526764;
+    font: 14px/1.75 "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+}

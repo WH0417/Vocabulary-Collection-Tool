@@ -102,6 +102,58 @@ def check_pdf(temporary):
     expect_error(encrypted, "密码保护")
 
 
+def check_pdf_glued_words(temporary):
+    path = temporary / "glued.pdf"
+    joined = "Inrecentyears theabilityto thisisanexample intheclassroom something time-tested Honeymark."
+    with pymupdf.open() as source:
+        for rotation in (0, 90):
+            page = source.new_page(width=595, height=842)
+            page.insert_text((65, 105), joined)
+            page.insert_text((65, 150), "Zorx", fontsize=12)
+            after_zorx = 65 + pymupdf.get_text_length("Zorx", fontsize=12)
+            # The deliberate gap is below MuPDF's automatic space threshold at this size.
+            page.insert_text((after_zorx + 1.4, 150), "quend", fontsize=12)
+            if rotation:
+                page.set_cropbox(pymupdf.Rect(20, 10, 570, 810))
+                page.set_rotation(rotation)
+        source.save(path)
+    original = path.read_bytes()
+    doc = open_document(path)
+    try:
+        for index, unit in enumerate(doc.units):
+            assert unit.text == joined + "\nZorxquend"
+            assert unit.readable_text() == (
+                "In recent years the ability to this is an example in the classroom "
+                "something time-tested Honeymark.\nZorx quend"
+            )
+            assert [unit.text[word.start:word.end] for word in unit.words] == [
+                "In", "recent", "years", "the", "ability", "to", "this", "is", "an", "example",
+                "in", "the", "classroom", "something", "time-tested", "Honeymark", "Zorx", "quend",
+            ]
+            ability_start = unit.text.index("ability")
+            the_start = ability_start - len("the")
+            to_edge = ability_start + len("ability")
+            assert unit.readable_text(the_start, to_edge + 2) == "the ability to"
+            assert unit.readable_text(ability_start, to_edge) == "ability"
+            assert unit.readable_text(the_start, ability_start) == "the"
+            assert unit.readable_text(to_edge, to_edge) == ""
+            something_start = unit.text.index("something")
+            assert not any(something_start < offset < something_start + len("something")
+                           for offset in unit.inferred_spaces)
+            assert sorted(set(unit.inferred_spaces)) == list(unit.inferred_spaces)
+            first, second = unit.words[-2:]
+            assert first.end == second.start and first.box[index + 2] < second.box[index]
+        reopened = open_document(path)
+        try:
+            assert reopened.key == doc.key
+            assert reopened.units[0].inferred_spaces == doc.units[0].inferred_spaces
+        finally:
+            reopened.close()
+    finally:
+        doc.close()
+    assert path.read_bytes() == original
+
+
 def check_word(temporary):
     path = temporary / "阅读测试.docx"
     write_docx(path)
@@ -110,6 +162,7 @@ def check_word(temporary):
     assert not first.is_pdf
     assert [unit.label for unit in first.units] == ["第 1 段", "第 2 段"]
     assert [unit.text for unit in first.units] == ["Context matters.", "Practice\tagain."]
+    assert first.units[1].readable_text() == "Practice\tagain."
     assert open_document(path).key == first.key
     assert path.read_bytes() == original
     write_docx(path, "New version.")
@@ -126,8 +179,9 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="readword-") as directory:
         temporary = Path(directory)
         check_pdf(temporary)
+        check_pdf_glued_words(temporary)
         check_word(temporary)
         broken = temporary / "broken.pdf"
         broken.write_text("not a PDF", encoding="utf-8")
         expect_error(broken, "无法打开")
-    print("PASS: PDF word and compound coordinates, scanned page, encrypted/corrupt PDF, DOCX table, Word 97 DOC, stable versioning.")
+    print("PASS: PDF word coordinates and repaired spacing, scanned/encrypted/corrupt PDF, DOCX table, Word 97 DOC, stable versioning.")

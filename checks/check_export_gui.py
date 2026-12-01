@@ -3,6 +3,7 @@
 import csv
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 from tempfile import TemporaryDirectory
@@ -16,9 +17,9 @@ import pymupdf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import App, DEMO, EXPORT_FORMATS, library_directory
-from check_app import draw
+from check_app import double_click, draw
 from portable import DATABASE_NAME, PORTABLE_DATA_NAME
-from providers import TranslationResult, TranslationSettings, load_settings, save_settings
+from providers import TranslationError, TranslationResult, TranslationSettings, load_settings, save_settings
 from study import StudyStore
 
 
@@ -131,6 +132,123 @@ def check_gui():
                 app.close()
 
 
+def check_long_translation_gui():
+    with TemporaryDirectory(prefix="english-pick-long-translation-") as folder:
+        sentences = [
+            f"Passage {index:02d} describes how {('vocabulary practice ' * 7).strip()} can improve reading."
+            for index in range(42)
+        ]
+        source = " ".join(sentences)
+        assert len(source) > 5000
+        calls = []
+        retry_text = "Try this exact sentence again."
+
+        def network(text, settings, local_model, *, focus=None):
+            calls.append((settings.provider, text, focus))
+            if text == retry_text and sum(sent == retry_text for _, sent, _ in calls) == 1:
+                raise TranslationError("测试服务暂时不可用。")
+            return TranslationResult(f"第 {len(calls)} 段测试译文。", settings.provider)
+
+        with (patch.dict(os.environ, ENGLISH_PICK_DATA=folder),
+              patch("app.translate_selected", side_effect=network)):
+            root = tk.Tk()
+            app = App(root)
+            try:
+                draw(root)
+                assert not calls
+                for provider, limit in (("baidu", 1000), ("youdao", 5000)):
+                    config = TranslationSettings(provider=provider)
+                    first = len(calls)
+                    translation = app.run_translate(source, config)
+                    submitted = calls[first:]
+                    assert len(submitted) >= 2
+                    assert all(route == provider and focus is None for route, _, focus in submitted)
+                    parts = [text for _, text, _ in submitted]
+                    assert all(0 < len(part) <= limit and part.endswith(".") for part in parts)
+                    assert " ".join(parts) == source, "Requests must preserve whole sentences in order."
+                    assert re.findall(r"第 (\d+) 段测试译文。", translation) == [
+                        str(index) for index in range(first + 1, len(calls) + 1)
+                    ]
+
+                    before_repeat = len(calls)
+                    assert app.run_translate(source, TranslationSettings(provider=provider)) == translation
+                    assert len(calls) == before_repeat, "An identical successful request should be cached."
+
+                config = TranslationSettings(provider="baidu")
+                brief = "This first sentence is deliberately concise."
+                nearly_full = "The shift " + "significant " * 81 + "ends now."
+                assert len(nearly_full) <= 1000 < len(f"{brief} {nearly_full}")
+                first = len(calls)
+                app.run_translate(f"{brief} {nearly_full}", config)
+                assert [text for _, text, _ in calls[first:]] == [brief, nearly_full]
+
+                changed = source.replace("improve reading.", "strengthen reading.", 1)
+                before_change = len(calls)
+                app.run_translate(changed, config)
+                assert len(calls) > before_change, "Changing the source must miss the exact-request cache."
+
+                try:
+                    app.run_translate(retry_text, config)
+                except TranslationError:
+                    pass
+                else:
+                    raise AssertionError("The first failing request should surface its error.")
+                recovered = app.run_translate(retry_text, config)
+                assert app.run_translate(retry_text, config) == recovered
+                assert sum(text == retry_text for _, text, _ in calls) == 2
+            finally:
+                app.close()
+
+
+def check_youdao_side(root, app, source, next_selection, browser):
+    browser.reset_mock()
+    identity = app.translation_target
+    with (patch("app.open_youdao_popup") as popup,
+          patch.object(root, "clipboard_clear") as clear,
+          patch.object(root, "clipboard_append") as append):
+        process = popup.return_value
+        process.poll.return_value = None
+        named(app.side_body, tk.Button, "在右侧用有道翻译").invoke()
+        draw(root)
+        launched_identity, host, launched_process = app.youdao
+        side = app.side_youdao
+        assert launched_identity == identity and launched_process is process
+        assert side in descendants(app.side_body.master) and host in descendants(side)
+        assert host.winfo_ismapped()
+        popup.assert_called_once_with(source, app.library / "youdao-webview", parent_hwnd=host.winfo_id())
+
+        app.word_tab.invoke()
+        draw(root)
+        assert app.youdao[1] is host and host.winfo_exists() and not host.winfo_ismapped()
+        assert app.side_body.winfo_ismapped()
+
+        app.cn_tab.invoke()
+        draw(root)
+        assert app.youdao[1] is host and host.winfo_ismapped()
+        popup.assert_called_once()
+
+        app.close_web_translation()
+        draw(root)
+        assert app.youdao is None and not host.winfo_exists()
+        assert app.side_youdao is side and side.winfo_exists()
+        assert app.side_body.winfo_ismapped()
+        named(app.side_body, tk.Button, "在右侧用有道翻译").invoke()
+        draw(root)
+        replacement = app.youdao[1]
+        assert replacement is not host and replacement.winfo_ismapped()
+        assert popup.call_count == 2
+
+        app.selection = next_selection
+        app.request_selection_translation()
+        draw(root)
+        assert app.translation_target != identity
+        assert app.youdao is None and not replacement.winfo_exists()
+        assert app.side_youdao is side and side.winfo_exists()
+        clear.assert_not_called()
+        append.assert_not_called()
+        browser.assert_not_called()
+
+
 def check_free_gui():
     with TemporaryDirectory(prefix="english-pick-free-gui-") as folder:
         pdf = Path(folder) / "short.pdf"
@@ -138,11 +256,19 @@ def check_free_gui():
             page = document.new_page()
             page.insert_text((50, 50), "Reading across\ntwo lines.")
             page.insert_text((50, 170), "Other paragraph.")
+            page = document.new_page()
+            oversize = " ".join(["café"] * 95)
+            assert len(oversize) < 500 < len(oversize.encode("utf-8"))
+            assert page.insert_textbox((50, 50, 450, 320), oversize, fontsize=12) >= 0
+            page = document.new_page()
+            page.insert_text((50, 50), "Theevidenceisclear.")
             document.save(pdf)
         calls = []
 
         def network(source, settings, local_model, *, focus=None):
             calls.append((settings.provider, source, focus))
+            if source == "Other paragraph.":
+                raise TranslationError("测试服务暂时不可用。")
             return TranslationResult("免费译文。", settings.provider)
 
         with (patch.dict(os.environ, ENGLISH_PICK_DATA=folder),
@@ -174,8 +300,53 @@ def check_free_gui():
                 assert url.hostname == "dict.youdao.com" and parse_qs(url.query)["word"] == ["Reading"]
                 named(app.side_body, tk.Button, "免费联网翻译").invoke()
                 draw(root)
-                assert len(calls) == 2 and calls[-1][2] == "Reading"
+                assert len(calls) == 2 and calls[-1] == ("mymemory", "Reading", "Reading")
                 assert app.card.meaning == "免费译文。"
+
+                selected_original = "Other paragraph."
+                start = app.unit.text.index(selected_original)
+                app.selection = (start, start + len(selected_original))
+                app.request_selection_translation()
+                draw(root)
+                assert calls[-1] == ("mymemory", selected_original, None)
+                assert named(app.side_body, tk.Label, "测试服务暂时不可用").winfo_exists()
+                check_youdao_side(root, app, selected_original, (0, app.unit.block_breaks[0]), browser)
+
+                app.show_unit(1)
+                draw(root)
+                assert not app.unit.block_breaks
+                assert len(app.unit.text.encode("utf-8")) > 500
+                before_oversize = len(calls)
+                app.selection = (0, len(app.unit.text))
+                app.request_selection_translation()
+                draw(root)
+                assert len(calls) == before_oversize, "MyMemory must not receive an oversized UTF-8 request."
+                assert "500" in app.status.cget("text") and "字节" in app.status.cget("text")
+                assert named(app.side_body, tk.Button, "在右侧用有道翻译").winfo_exists()
+
+                app.show_unit(2)
+                draw(root)
+                assert app.unit.text == "Theevidenceisclear."
+                app.selection = (0, len(app.unit.text))
+                app.request_selection_translation()
+                draw(root)
+                assert calls[-1] == ("mymemory", "The evidence is clear.", None)
+
+                app.toggle_pdf()
+                draw(root)
+                assert app.text.get("1.0", "end-1c") == "The evidence is clear."
+                start = app.unit.text.index("evidence")
+                end = start + len("evidence")
+                x, y, width, height = app.text.bbox(app.text_index(start))
+                double_click(app.text, x + width // 2, y + height // 2)
+                assert (app.card.term, app.card.start, app.card.end) == ("evidence", start, end)
+                assert app.card.context == "The evidence is clear."
+                assert app.text.get(*app.text.tag_ranges("saved")) == "evidence"
+                end_of_phrase = end + len("is")
+                app.text.tag_add("sel", app.text_index(start), app.text_index(end_of_phrase, end=True))
+                assert app.selected_range() == (start, end_of_phrase)
+                app.capture_selection()
+                assert app.card.term == "evidence is"
 
                 app.settings()
                 draw(root)
@@ -203,6 +374,7 @@ def check_portable_precedence():
 
 if __name__ == "__main__":
     check_gui()
+    check_long_translation_gui()
     check_free_gui()
     check_portable_precedence()
-    print("PASS: scoped four-format export, portable directory, explicit short-text translation and browser lookup.")
+    print("PASS: scoped export, portable paths, cached long translation, MyMemory gates, and embedded Youdao.")
